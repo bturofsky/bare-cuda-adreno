@@ -81,7 +81,8 @@ spirv-val --target-env "$env750" build/adreno-750/va.spv 2>/dev/null \
 
 # structural spot-checks on the artifact
 spirv-dis build/adreno-830/va.spv > build/va.spvasm 2>/dev/null
-grep -q "get_global_id" build/va.spvasm && ok "work-item builtin present (tid.x lane)" || bad "get_global_id missing"
+grep -q "get_local_id" build/va.spvasm && ok "tid.x lowers to get_local_id (position within the block)" || bad "get_local_id missing"
+! grep -q "get_global_id" build/va.spvasm && ok "no get_global_id on the tid.x path (would double-count the block offset)" || bad "get_global_id present: blockIdx*blockDim + get_global_id double-counts"
 grep -q "CrossWorkgroup" build/va.spvasm && ok "global storage = CrossWorkgroup" || bad "storage class wrong"
 
 # negative: validator must reject a non-SPIR-V file
