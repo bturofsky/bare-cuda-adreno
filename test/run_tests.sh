@@ -81,8 +81,10 @@ spirv-val --target-env "$env750" build/adreno-750/va.spv 2>/dev/null \
 
 # structural spot-checks on the artifact
 spirv-dis build/adreno-830/va.spv > build/va.spvasm 2>/dev/null
-grep -q "get_local_id" build/va.spvasm && ok "tid.x lowers to get_local_id (position within the block)" || bad "get_local_id missing"
-! grep -q "get_global_id" build/va.spvasm && ok "no get_global_id on the tid.x path (would double-count the block offset)" || bad "get_global_id present: blockIdx*blockDim + get_global_id double-counts"
+grep -q "BuiltIn LocalInvocationId" build/va.spvasm && ok "tid.x lowers to the LocalInvocationId BuiltIn (position within the block)" || bad "LocalInvocationId BuiltIn missing"
+grep -q "BuiltIn WorkgroupId" build/va.spvasm && ok "ctaid.x lowers to the WorkgroupId BuiltIn" || bad "WorkgroupId BuiltIn missing"
+grep -q "OpTypePointer Input %v3ulong" build/va.spvasm && ! grep -q "OpTypePointer Input %v3uint" build/va.spvasm && ok "work-item BuiltIns are 64-bit (size_t under Physical64)" || bad "32-bit work-item BuiltIn under Physical64"
+! grep -qE "get_global_id|GlobalInvocationId" build/va.spvasm && ok "no global id on the tid.x path (would double-count the block offset)" || bad "global id present: double-counts the block offset"
 grep -q "CrossWorkgroup" build/va.spvasm && ok "global storage = CrossWorkgroup" || bad "storage class wrong"
 
 # negative: validator must reject a non-SPIR-V file
