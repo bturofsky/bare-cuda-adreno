@@ -64,3 +64,25 @@ negative-tested (rejects junk).
 
 **Reproduce:** `make doctor && make test`, `make aot-all`,
 `scripts/verify_adreno.sh` (arms on the device).
+
+## 2026-12-17 — shared front end adopted (bare-cuda-translator, Khronos profile)
+
+The translator is now the family's shared PTX front end, vendored byte-for-byte
+and pinned (`translator/SHARED.sha256`, `make sync-translator`), built for the
+`opencl-khr` profile. It replaces this repo's 524-line v0 translator.
+
+Measured on the host (`make test`, 50 checks, 0 failed):
+- warp-level kernels (`fixtures/shfl_reduce.ptx`: `warpSum`, `warpScan`) translate
+  and validate with `spirv-val` at every target's own env (spv1.5 for adreno-830,
+  strict spv1.3 for adreno-750 / adreno-740);
+- shuffles lower to core `OpGroupNonUniformShuffle`; the SPIR-V names no Intel
+  instruction or extension;
+- a kernel that uses warp instructions checks the device's sub-group size at
+  entry: any size other than 32 sets abort bit 2 and ends the launch, so a
+  driver with a different sub-group width fails by name instead of computing
+  wrong values. Kernels without warp instructions carry no guard.
+
+**Not measured:** nothing here has run on an Adreno GPU. Whether Qualcomm's
+driver accepts `cl_khr_subgroup_shuffle` and offers 32-wide sub-groups is a
+hardware-gate question (ROADMAP phase 2). The honesty test's "unsupported
+opcode" is now `suld.b.1d.v2.u32`; `shfl.idx.b32`, the old example, is supported.

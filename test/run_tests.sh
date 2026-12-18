@@ -24,6 +24,15 @@ check "adrenoscan builds warning-free" $?
 make --no-print-directory translator/ptx2llvm.bin >/dev/null 2>&1
 check "ptx2llvm builds warning-free" $?
 
+(cd translator && shasum -a 256 -c SHARED.sha256 >/dev/null 2>&1) \
+  && ok "translator is the pinned shared front end (translator/SHARED.sha256)" || bad "vendored translator differs from its pin (make sync-translator)"
+if [ -f ../bare-cuda-translator/ptx2llvm.c ]; then
+  cmp -s ../bare-cuda-translator/ptx2llvm.c translator/ptx2llvm.c && cmp -s ../bare-cuda-translator/ptx2llvm_main.c translator/ptx2llvm_main.c \
+    && ok "vendored translator == sibling bare-cuda-translator checkout" || bad "vendored translator is behind the sibling checkout (make sync-translator)"
+fi
+grep -q "target opencl-khr" <(./translator/ptx2llvm.bin fixtures/vectorAdd.ptx _Z9vectorAddPKfS0_Pfi 2>/dev/null) \
+  && ok "built for the Khronos profile (opencl-khr)" || bad "translator not built for opencl-khr"
+
 hr "translator: PTX -> LLVM IR (spir64)"
 ./translator/ptx2llvm.bin fixtures/vectorAdd.ptx _Z9vectorAddPKfS0_Pfi > build/va.ll 2>/dev/null
 check "fixture PTX translates (exit 0)" $?
@@ -47,16 +56,16 @@ cat > build/bad.ptx <<'EOF'
 .param .u64 bad_kernel_param_0
 )
 {
-.reg .b32 %r<2>;
+.reg .b32 %r<3>;
 ld.param.u64 %rd1, [bad_kernel_param_0];
-shfl.idx.b32 %r1, %r1, %r1, 3;
+suld.b.1d.v2.u32 [%rd1], {%r1, %r2};
 ret;
 }
 EOF
 ./translator/ptx2llvm.bin build/bad.ptx bad_kernel > /dev/null 2> build/bad.err
 RC_BAD=$?
 [ "$RC_BAD" -eq 2 ] && ok "unsupported opcode -> exit 2 (hard-fail)" || bad "unsupported opcode exit=$RC_BAD (want 2)"
-grep -q "shfl.idx.b32" build/bad.err && ok "failing opcode NAMED on stderr" || bad "opcode not named"
+grep -q "suld.b.1d.v2.u32" build/bad.err && ok "failing opcode NAMED on stderr" || bad "opcode not named"
 
 ./translator/ptx2llvm.bin fixtures/vectorAdd.ptx _no_such_kernel_ > /dev/null 2>&1
 [ $? -eq 1 ] && ok "kernel-not-found -> exit 1" || bad "kernel-not-found exit wrong"
@@ -86,6 +95,25 @@ grep -q "BuiltIn WorkgroupId" build/va.spvasm && ok "ctaid.x lowers to the Workg
 grep -q "OpTypePointer Input %v3ulong" build/va.spvasm && ! grep -q "OpTypePointer Input %v3uint" build/va.spvasm && ok "work-item BuiltIns are 64-bit (size_t under Physical64)" || bad "32-bit work-item BuiltIn under Physical64"
 ! grep -qE "get_global_id|GlobalInvocationId" build/va.spvasm && ok "no global id on the tid.x path (would double-count the block offset)" || bad "global id present: double-counts the block offset"
 grep -q "CrossWorkgroup" build/va.spvasm && ok "global storage = CrossWorkgroup" || bad "storage class wrong"
+
+# warp-level kernels (shuffles): the shared front end's Khronos profile, per target
+for k in _Z7warpSumPfS_i _Z8warpScanPfS_i; do
+  ./translator/ptx2llvm.bin fixtures/shfl_reduce.ptx $k > build/$k.ll 2>/dev/null \
+    && "$OPTB" -O2 build/$k.ll -o build/$k.bc 2>/dev/null
+  for t in adreno-830 adreno-750 adreno-740; do
+    env=$(grep -E '^TARGET_SPIRV_ENV' "targets/$t.mk" | cut -d= -f2- | tr -d ' ')
+    maxv=$(grep -E '^TARGET_SPIRV_MAX' "targets/$t.mk" | cut -d= -f2- | tr -d ' ')
+    llvm-spirv --spirv-max-version "$maxv" build/$k.bc -o "build/$t/$k.spv" 2>/dev/null \
+      && spirv-val --target-env "$env" "build/$t/$k.spv" 2>/dev/null
+    check "warp kernel $k for $t validates at $env" $?
+  done
+done
+spirv-dis build/adreno-740/_Z7warpSumPfS_i.spv > build/warp.spvasm 2>/dev/null
+{ grep -q OpGroupNonUniformShuffle build/warp.spvasm && ! grep -q INTEL build/warp.spvasm; } \
+  && ok "shuffles are core OpGroupNonUniformShuffle: no Intel instruction or extension" || bad "shuffle lowering needs a vendor extension"
+{ grep -q "get_max_sub_group_size" build/_Z7warpSumPfS_i.ll && grep -q "__bca_abort, i32 4" build/_Z7warpSumPfS_i.ll; } \
+  && ok "warp kernels guard sub-group size 32: any other size fails the launch (abort bit 2), never a wrong value" || bad "sub-group size guard missing"
+! grep -q "__bca_abort" build/va.ll && ok "kernels without warp instructions carry no guard and no hidden argument" || bad "guard on a plain kernel"
 
 # negative: validator must reject a non-SPIR-V file
 echo "not spir-v" > build/junk.spv
