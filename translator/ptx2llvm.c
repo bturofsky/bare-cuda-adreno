@@ -12,6 +12,9 @@
  *   opencl-khr    spir64 + OpenCL builtins; sub-group shuffles through the Khronos
  *                 sub_group_shuffle (cl_khr_subgroup_shuffle). For any conformant
  *                 OpenCL 3.0 / SPIR-V driver without Intel extensions (Adreno).
+ *   amdgcn        amdgcn-amd-amdhsa code objects for LLVM's AMDGPU back end: work-item
+ *                 builtins over its intrinsics and the HSA dispatch packet. Warp-level
+ *                 instructions, .local arrays and device printf are refused by name.
  *
  * Design (correct by construction, optimized by LLVM — never hand-folded):
  *   - every PTX virtual register gets an alloca slot in the entry block, typed by
@@ -70,10 +73,13 @@ struct bct_target {
   const char *shfl_i32, *shfl_f32;   /* mangled sub-group shuffle builtins: (value, lane) -> value */
   int reqd_sgs_md;                   /* 1: the compiler honours !intel_reqd_sub_group_size (a warp = one 32-lane sub-group) */
   int sgs_guard;                     /* 1: no way to require the size: the kernel checks it and aborts the launch if not 32 */
+  int amdgcn;                        /* 1: AMD code objects (amdgcn-amd-amdhsa): slots are private (addrspace 5) and the
+                                        OpenCL-flavoured module is re-lowered by lower_amdgcn() */
 };
 static const struct bct_target bct_targets[] = {
-  { "opencl-intel", "_Z23intel_sub_group_shuffleij", "_Z23intel_sub_group_shufflefj", 1, 0 },
-  { "opencl-khr",   "_Z17sub_group_shuffleij",       "_Z17sub_group_shufflefj",       0, 1 },
+  { "opencl-intel", "_Z23intel_sub_group_shuffleij", "_Z23intel_sub_group_shufflefj", 1, 0, 0 },
+  { "opencl-khr",   "_Z17sub_group_shuffleij",       "_Z17sub_group_shufflefj",       0, 1, 0 },
+  { "amdgcn",       "_Z17sub_group_shuffleij",       "_Z17sub_group_shufflefj",       0, 0, 1 },
 };
 #ifndef BCT_DEFAULT_TARGET
 #define BCT_DEFAULT_TARGET "opencl-intel"
@@ -132,6 +138,8 @@ typedef struct {
   int uses_subgroups, uses_barrier, uses_fma, uses_h16cvt, uses_f64h;
   const struct bct_target *tgt;   /* the target profile this translation lowers for */
   int sg_guard;                   /* this pass emits the sub-group-size guard (set by translate_core's second pass) */
+  /* which PTX instruction first called each OpenCL builtin: a refusal names the instruction, not only the builtin */
+  struct { char fn[64]; char op[64]; } bi[48]; int nbi;
 
   /* destination census: how often each register is written, and its immediate if written once by mov <imm> */
   struct { char name[32]; int writes; int has_imm; long long imm; } *defs; int cdefs;
@@ -183,11 +191,11 @@ static int tybits(const char *t) {
 
 static int slot_load(ctx *c, const char *reg, const char *ty) {
   int t = c->tmp++;
-  sb_put(&c->out, "  %%t%d = load %s, ptr %%slot.%s\n", t, ty, reg + 1);
+  sb_put(&c->out, "  %%t%d = load %s, ptr%s %%slot.%s\n", t, ty, c->tgt->amdgcn ? " addrspace(5)" : "", reg + 1);
   return t;
 }
 static void slot_store(ctx *c, const char *reg, const char *ty, int v) {
-  sb_put(&c->out, "  store %s %%t%d, ptr %%slot.%s\n", ty, v, reg + 1);
+  sb_put(&c->out, "  store %s %%t%d, ptr%s %%slot.%s\n", ty, v, c->tgt->amdgcn ? " addrspace(5)" : "", reg + 1);
 }
 
 /* ensure a slot exists for reg (lazy registration; inventory pre-pass also
@@ -2207,7 +2215,20 @@ static int exec_stmt(ctx *c, char tok[][TOKLEN], int ntok) {
     }
   }
   size_t start = c->out.len;
+  const size_t at0 = c->out.len;
   int r = exec_stmt_core(c, tok, ntok);
+  if (c->out.buf && c->out.len > at0)
+    for (const char *q = c->out.buf + at0; (q = strstr(q, "@_Z")); q++) {
+      const char *e = q + 1;
+      while (isalnum((unsigned char)*e) || *e == '_') e++;
+      int known = 0;
+      for (int i = 0; i < c->nbi; i++) if (strlen(c->bi[i].fn) == (size_t)(e - q - 1) && !strncmp(c->bi[i].fn, q + 1, (size_t)(e - q - 1))) known = 1;
+      if (!known && c->nbi < 48 && (size_t)(e - q - 1) < sizeof c->bi[0].fn) {
+        snprintf(c->bi[c->nbi].fn, sizeof c->bi[0].fn, "%.*s", (int)(e - q - 1), q + 1);
+        snprintf(c->bi[c->nbi].op, sizeof c->bi[0].op, "%.63s", tok[0]);
+        c->nbi++;
+      }
+    }
   c->ftz = 0;
   if (vq && r == 0) {
     sbuf vb = {0};
@@ -2221,6 +2242,88 @@ static int exec_stmt(ctx *c, char tok[][TOKLEN], int ntok) {
     if (vb.buf) { sb_put(&c->out, "%s", vb.buf); free(vb.buf); }
   }
   return r;
+}
+
+/* ---- AMD code objects: the OpenCL-flavoured module re-lowered for amdgcn-amd-amdhsa -----------------------------
+ * The body is target-neutral LLVM IR plus OpenCL builtins by name. For AMD the builtins this profile implements
+ * are DEFINED here over the back end's own intrinsics and the HSA dispatch packet; every other builtin is left
+ * declared and the kernel is refused with its name. Nothing is approximated. */
+static void sb_replace_all(sbuf *b, const char *from, const char *to) {
+  if (!b->buf || !strstr(b->buf, from)) return;
+  sbuf n = { 0 };
+  const size_t fl = strlen(from);
+  for (const char *p = b->buf;;) {
+    const char *q = strstr(p, from);
+    if (!q) { sb_put(&n, "%s", p); break; }
+    sb_put(&n, "%.*s%s", (int)(q - p), p, to);
+    p = q + fl;
+  }
+  free(b->buf);
+  *b = n;
+}
+/* drop the whole line that starts with `line_prefix` (a declaration this profile defines instead) */
+static void sb_drop_line(sbuf *b, const char *line_prefix) {
+  char *q = b->buf ? strstr(b->buf, line_prefix) : NULL;
+  if (!q || (q != b->buf && q[-1] != '\n')) return;
+  char *e = strchr(q, '\n');
+  e = e ? e + 1 : q + strlen(q);
+  memmove(q, e, strlen(e) + 1);
+  b->len = strlen(b->buf);
+}
+static const char AMDGCN_PRELUDE[] =
+  "\n; ---- amdgcn: OpenCL work-item builtins over the back end's intrinsics and the HSA dispatch packet ----\n"
+  "declare i32 @llvm.amdgcn.workitem.id.x()\ndeclare i32 @llvm.amdgcn.workitem.id.y()\ndeclare i32 @llvm.amdgcn.workitem.id.z()\n"
+  "declare i32 @llvm.amdgcn.workgroup.id.x()\ndeclare i32 @llvm.amdgcn.workgroup.id.y()\ndeclare i32 @llvm.amdgcn.workgroup.id.z()\n"
+  "declare ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()\ndeclare void @llvm.amdgcn.s.barrier()\n"
+  "define internal i64 @_Z12get_local_idj(i32 %d) alwaysinline {\n"
+  "  %x = call i32 @llvm.amdgcn.workitem.id.x()\n  %y = call i32 @llvm.amdgcn.workitem.id.y()\n  %z = call i32 @llvm.amdgcn.workitem.id.z()\n"
+  "  %c1 = icmp eq i32 %d, 1\n  %c2 = icmp eq i32 %d, 2\n  %a = select i1 %c1, i32 %y, i32 %x\n  %b = select i1 %c2, i32 %z, i32 %a\n"
+  "  %r = zext i32 %b to i64\n  ret i64 %r\n}\n"
+  "define internal i64 @_Z12get_group_idj(i32 %d) alwaysinline {\n"
+  "  %x = call i32 @llvm.amdgcn.workgroup.id.x()\n  %y = call i32 @llvm.amdgcn.workgroup.id.y()\n  %z = call i32 @llvm.amdgcn.workgroup.id.z()\n"
+  "  %c1 = icmp eq i32 %d, 1\n  %c2 = icmp eq i32 %d, 2\n  %a = select i1 %c1, i32 %y, i32 %x\n  %b = select i1 %c2, i32 %z, i32 %a\n"
+  "  %r = zext i32 %b to i64\n  ret i64 %r\n}\n"
+  /* hsa_kernel_dispatch_packet_t: u16 workgroup_size_{x,y,z} at 4/6/8, u32 grid_size_{x,y,z} at 12/16/20 */
+  "define internal i64 @_Z14get_local_sizej(i32 %d) alwaysinline {\n"
+  "  %p = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()\n  %o = shl i32 %d, 1\n  %o4 = add i32 %o, 4\n"
+  "  %q = getelementptr i8, ptr addrspace(4) %p, i32 %o4\n  %w = load i16, ptr addrspace(4) %q, align 2\n"
+  "  %r = zext i16 %w to i64\n  ret i64 %r\n}\n"
+  "define internal i64 @_Z14get_num_groupsj(i32 %d) alwaysinline {\n"
+  "  %p = call ptr addrspace(4) @llvm.amdgcn.dispatch.ptr()\n  %o = shl i32 %d, 2\n  %o12 = add i32 %o, 12\n"
+  "  %q = getelementptr i8, ptr addrspace(4) %p, i32 %o12\n  %g = load i32, ptr addrspace(4) %q, align 4\n"
+  "  %l = call i64 @_Z14get_local_sizej(i32 %d)\n  %g64 = zext i32 %g to i64\n  %s = add i64 %g64, %l\n  %s1 = sub i64 %s, 1\n"
+  "  %r = udiv i64 %s1, %l\n  ret i64 %r\n}\n"
+  "define internal void @_Z7barrierj(i32 %f) alwaysinline convergent {\n  call void @llvm.amdgcn.s.barrier()\n  ret void\n}\n";
+
+static int lower_amdgcn(ctx *c) {
+  if (c->nlocals) { snprintf(c->fail, sizeof c->fail, ".local per-thread arrays (not lowered for amdgcn yet)"); return 2; }
+  if (c->uses_printf) { snprintf(c->fail, sizeof c->fail, "device printf (not lowered for amdgcn yet)"); return 2; }
+  sbuf *b = &c->out;
+  sb_replace_all(b, "target triple = \"spir64-unknown-unknown\"", "target triple = \"amdgcn-amd-amdhsa\"");
+  sb_replace_all(b, "define spir_kernel void", "define amdgpu_kernel void");
+  sb_replace_all(b, "spir_func ", "");
+  sb_replace_all(b, " addrspace(4)", "");                         /* OpenCL generic -> AMD flat (address space 0) */
+  sb_replace_all(b, "syncscope(\"device\")", "syncscope(\"agent\")");
+  /* a struct passed by value: kernels take it by reference into the kernel-argument segment (read-only here) */
+  sb_replace_all(b, "ptr byval(", "ptr byref(");
+  static const char *defined[] = { "declare i64 @_Z12get_local_idj(i32)", "declare i64 @_Z12get_group_idj(i32)",
+    "declare i64 @_Z14get_num_groupsj(i32)", "declare i64 @_Z14get_local_sizej(i32)", "declare void @_Z7barrierj(i32)" };
+  for (size_t i = 0; i < sizeof defined / sizeof *defined; i++) sb_drop_line(b, defined[i]);
+  /* any OpenCL builtin still only declared has no AMD lowering here: refuse it by name */
+  for (const char *q = b->buf; (q = strstr(q, "declare ")); q++) {
+    const char *at = strstr(q, "@_Z"), *nl = strchr(q, '\n');
+    if ((q == b->buf || q[-1] == '\n') && at && (!nl || at < nl)) {
+      const char *e = strchr(at, '(');
+      char fn[64]; snprintf(fn, sizeof fn, "%.*s", e && e - at - 1 < 63 ? (int)(e - at - 1) : 40, at + 1);
+      const char *op = NULL;
+      for (int i = 0; i < c->nbi; i++) if (!strcmp(c->bi[i].fn, fn)) op = c->bi[i].op;
+      if (op) snprintf(c->fail, sizeof c->fail, "%s: needs OpenCL builtin %s (no amdgcn lowering yet)", op, fn);
+      else snprintf(c->fail, sizeof c->fail, "OpenCL builtin %s (no amdgcn lowering yet)", fn);
+      return 2;
+    }
+  }
+  sb_put(b, "%s", AMDGCN_PRELUDE);
+  return 0;
 }
 
 /* ---- the translator entry -------------------------------------------------------- */
@@ -2591,7 +2694,7 @@ static int translate_body(ctx *cp, const char *ptx, size_t ptx_len, const char *
          c.uses_abort ? ", ptr addrspace(1) %__bca_abort" : "", "@@KMD@@");
   sb_put(&c.out, "entry:\n");
   for (int i = 0; i < c.nregs; i++)
-    sb_put(&c.out, "  %%slot.%s = alloca %s, align 8\n", c.regs[i].name + 1, c.regs[i].ty);
+    sb_put(&c.out, "  %%slot.%s = alloca %s, align 8%s\n", c.regs[i].name + 1, c.regs[i].ty, c.tgt->amdgcn ? ", addrspace(5)" : "");
   for (int i = 0; i < c.nlocals; i++)
     sb_put(&c.out, "  %%loc.%s = alloca [%d x i8], align %d\n", c.locals[i].name, c.locals[i].size, c.locals[i].align);
   if (c.uses_printf) sb_put(&c.out, "  %%pf.i = alloca i32, align 4\n");
@@ -2786,6 +2889,7 @@ static int translate_body(ctx *cp, const char *ptx, size_t ptx_len, const char *
   sb_put(&hdr, "attributes #0 = { convergent nounwind }\n");
   free(c.out.buf);
   c.out = hdr;
+  if (!rc && !c.fail[0] && c.tgt->amdgcn && lower_amdgcn(&c)) rc = 2;
 
   if (rc == 2 || c.fail[0]) {
     snprintf(err, err_cap, "%s", c.fail);
